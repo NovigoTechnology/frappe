@@ -142,7 +142,7 @@ def __getattr__(name: str):
 	raise AttributeError(f"module 'frappe' has no attribute {name!r}")
 
 
-__version__ = "16.0.0+Novigo"
+__version__ = "16.1.0+Novigo"
 __title__ = "Frappe Framework"
 
 if TYPE_CHECKING:  # pragma: no cover
