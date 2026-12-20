@@ -22,6 +22,12 @@ _CONTEXT_OVERFLOW_MARKERS = (
 	"exceeds the context window",
 	"maximum context length",
 	"prompt is too long",
+	"exceed context limit",
+	"maximum context limit",
+	"longer than the model's context length",
+	"input tokens exceed the configured limit",
+	"exceeds the available context size",
+	"exceeds the maximum number of tokens allowed",
 )
 _NON_TRANSIENT_RATE_LIMIT_MARKERS = (
 	"insufficient quota",
@@ -48,6 +54,10 @@ _OVERLOADED_MARKERS = (
 )
 # OpenRouter's reset time, in epoch milliseconds, inside its error body
 _RATE_LIMIT_RESET = re.compile(r'"x-ratelimit-reset"\s*:\s*"?(\d{13})\b', re.IGNORECASE)
+# LiteLLM's wrapping of a provider's message: `litellm.APIError: APIError: OpenAIException - <message>`
+_LITELLM_WRAPPING = re.compile(r"^litellm\.(\w+):\s*(?:\1:\s*)?(?:\w+Exception\s*-\s*)?")
+# and the exception it says to catch, after some
+_LITELLM_ADVICE = re.compile(r"\.?\s*Handle with `litellm\.\w+`\.?$")
 
 
 class ProviderError(Exception):
@@ -67,7 +77,7 @@ class ProviderError(Exception):
 		self.retryable = retryable
 		self.status_code = status_code
 		self.provider = provider
-		self.detail = _truncate(detail.strip() or "Unknown provider error")
+		self.detail = _truncate(_unwrapped(detail.strip()) or "Unknown provider error")
 		self.retry_after_seconds = retry_after_seconds
 		status = f" (HTTP {status_code})" if status_code is not None else ""
 		super().__init__(f"{provider} {kind.replace('_', ' ')} error{status}: {self.detail}")
@@ -207,6 +217,8 @@ def provider_error_detail(value: Any) -> str:
 	sources: list[Mapping[str, Any]] = [value]
 	for key in ("error", "response"):
 		nested = value.get(key)
+		if key == "error" and isinstance(nested, str) and nested.strip():
+			parts.append(nested.strip())  # some providers send the message alone
 		if isinstance(nested, Mapping):
 			sources.append(nested)
 			nested_error = nested.get("error")
@@ -217,7 +229,8 @@ def provider_error_detail(value: Any) -> str:
 		# and by flow's own HTTP boundary.
 		for key in ("type", "code", "message", "detail"):
 			item = source.get(key)
-			if isinstance(item, str) and item.strip():
+			# Anthropic's envelope types every error body "error": it says nothing
+			if isinstance(item, str) and item.strip() and item.strip() != "error":
 				parts.append(item.strip())
 	return ": ".join(dict.fromkeys(parts))
 
@@ -249,6 +262,8 @@ def _classify_untyped(
 		(status_code is not None and status_code >= 500)
 		or status_code in {409, 425}
 		or any(marker in normalized for marker in _OVERLOADED_MARKERS)
+		# Anthropic's and Grove's type for a fault of their own, which only a stream sends without a status
+		or (status_code is None and "api error" in normalized)
 	):
 		kind = "overloaded"
 		retryable = True
@@ -306,6 +321,16 @@ def _exception_context(
 		or type(error).__name__
 	)
 	return status_code, headers or None, detail
+
+
+def _unwrapped(text: str) -> str:
+	"""The provider's own message out of LiteLLM's wrapping, a JSON body read like any other."""
+	message = _LITELLM_ADVICE.sub("", _LITELLM_WRAPPING.sub("", text, count=1))
+	if message == text:
+		return text
+	if message[:2] in ("b'", 'b"') and message[-1:] == message[1]:
+		message = message[2:-1]  # a body LiteLLM printed as bytes
+	return provider_error_detail(message) or text
 
 
 def _status_code(error: Exception, response: Any) -> int | None:

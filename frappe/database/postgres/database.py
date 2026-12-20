@@ -2,6 +2,7 @@ import datetime
 import re
 from contextlib import contextmanager
 from decimal import Decimal
+from functools import lru_cache
 from itertools import batched
 
 import psycopg
@@ -201,11 +202,13 @@ class PostgresExceptionUtil:
 		# wait, but postgres aborts the loser with SERIALIZATION_FAILURE ("could not serialize
 		# access due to concurrent update"). Classifying it here routes it through frappe's deadlock
 		# retry instead of surfacing as an unhandled query error.
-		return isinstance(e, errors.DeadlockDetected | errors.SerializationFailure)
+		return isinstance(
+			e, errors.DeadlockDetected | errors.SerializationFailure | frappe.QueryDeadlockError
+		)
 
 	@staticmethod
 	def is_timedout(e):
-		return isinstance(e, errors.QueryCanceled | errors.LockNotAvailable)
+		return isinstance(e, errors.QueryCanceled | errors.LockNotAvailable | frappe.QueryTimeoutError)
 
 	@staticmethod
 	def is_read_only_mode_error(e) -> bool:
@@ -261,7 +264,7 @@ class PostgresExceptionUtil:
 
 	@staticmethod
 	def is_statement_timeout(e):
-		return PostgresDatabase.is_timedout(e) or isinstance(e, frappe.QueryTimeoutError)
+		return PostgresDatabase.is_timedout(e)
 
 	@staticmethod
 	def is_data_too_long(e):
@@ -377,6 +380,7 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 			cursor_factory=PostgresCursor,
 			prepare_threshold=2,
 		)
+		conn.prepared_max = 500
 		# set after connecting, not as startup options, which PgBouncer rejects or drops
 		conn.execute(
 			sql.SQL(
@@ -501,6 +505,9 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 		if query_type in CREATE_OR_DROP:
 			frappe.client_cache.delete_keys("db_tables::*")
 		if query_type in DDL_QUERY_TYPES:
+			if not self._transaction_has_schema_changes:
+				# other connections see the new schema only after the commit
+				self.after_commit.add(lambda: frappe.client_cache.delete_keys("table_columns::*"))
 			self._transaction_has_schema_changes = True
 		elif query_type == "commit":
 			self._transaction_has_schema_changes = False
@@ -1057,13 +1064,26 @@ class PostgresDatabase(PostgresExceptionUtil, Database):
 
 	def _get_integer_positions(self, table_name: str, fields: list[str]) -> set[int]:
 		"""Positions of `fields` that are integer columns, where COPY needs 1.0 sent as 1."""
+		integer_columns = self._get_integer_columns(table_name)
+		return {position for position, field in enumerate(fields) if field in integer_columns}
+
+	def _get_integer_columns(self, table_name: str) -> list[str]:
+		"""Cached until a schema change commits. Not cached while this transaction changes the schema."""
+		key = f"table_columns::{self.db_schema}::{table_name}::integer"
+		use_cache = not self._transaction_has_schema_changes
+		if use_cache and (integer_columns := frappe.client_cache.get_value(key)) is not None:
+			return integer_columns
+
 		integer_columns = self.sql(
 			"""SELECT column_name FROM information_schema.columns
 			WHERE table_schema = %s AND table_name = %s AND data_type IN ('smallint', 'integer', 'bigint')""",
 			(self.db_schema, table_name),
 			pluck=True,
 		)
-		return {position for position, field in enumerate(fields) if field in integer_columns}
+		# a missing table has none, and every doctype table has integer columns
+		if use_cache and integer_columns:
+			frappe.client_cache.set_value(key, integer_columns)
+		return integer_columns
 
 
 def _integral_floats_as_ints(row, integer_positions):
@@ -1079,8 +1099,14 @@ def _integral_floats_as_ints(row, integer_positions):
 
 def modify_query(query):
 	""" "Modifies query according to the requirements of postgres"""
+	return _modify_query(str(query))
+
+
+# Values are bound separately, so the same query text repeats across requests
+@lru_cache(maxsize=1024)
+def _modify_query(query: str) -> str:
 	# replace ` with " only where a backtick delimits an identifier
-	query = convert_backtick_identifiers(str(query))
+	query = convert_backtick_identifiers(query)
 	query = replace_locate_with_strpos(query)
 	query = MYSQL_SYNTAX_PATTERN.sub(_rewrite_mysql_syntax, query)
 	# select from requires ""

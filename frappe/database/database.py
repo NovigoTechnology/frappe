@@ -32,6 +32,7 @@ from frappe.database.utils import (
 	get_doctype_sort_info,
 	get_query_type,
 	is_query_type,
+	redact_credentials,
 )
 from frappe.exceptions import DoesNotExistError, ImplicitCommitError
 from frappe.model.utils import is_single_doctype
@@ -59,8 +60,6 @@ if TYPE_CHECKING:
 	from MySQLdb.cursors import Cursor as MySQLdbCursor
 	from psycopg import Connection as PostgresConnection
 	from psycopg import Cursor as PostgresCursor
-	from pymysql.connections import Connection as MariadbConnection
-	from pymysql.cursors import Cursor as MariadbCursor
 
 ALLOWED_TYPES_FOR_VALUES = tuple | list | dict
 
@@ -100,7 +99,7 @@ class Database:
 	MAX_COLUMN_LENGTH = 64
 
 	OPTIONAL_COLUMNS = ("_user_tags", "_comments", "_assign", "_liked_by")
-	DEFAULT_SHORTCUTS = ("_Login", "__user", "_Full Name", "Today", "__today", "now", "Now")
+	DEFAULT_SHORTCUTS = ("_Login", "__user", "user_fullname", "_Full Name", "Today", "__today", "now", "Now")
 	STANDARD_VARCHAR_COLUMNS = ("name", "owner", "modified_by")
 	DEFAULT_COLUMNS = ("name", "creation", "modified", "modified_by", "owner", "docstatus", "idx")
 	CHILD_TABLE_COLUMNS = ("parent", "parenttype", "parentfield")
@@ -186,10 +185,8 @@ class Database:
 
 	def connect(self):
 		"""Connects to a database as set in `site_config.json`."""
-		self._conn: MySQLdbConnection | MariadbConnection | PostgresConnection | SQLiteConnection = (
-			self.get_connection()
-		)
-		self._cursor: MySQLdbCursor | MariadbCursor | PostgresCursor | SQLiteCursor = self._conn.cursor()
+		self._conn: MySQLdbConnection | PostgresConnection | SQLiteConnection = self.get_connection()
+		self._cursor: MySQLdbCursor | PostgresCursor | SQLiteCursor = self._conn.cursor()
 
 		try:
 			if execution_timeout := get_query_execution_timeout():
@@ -276,7 +273,7 @@ class Database:
 		:param pluck: Get the plucked field only.
 		:param explain: Print `EXPLAIN` in error log.
 		:param as_iterator: Returns iterator over results instead of fetching all results at once.
-		        This should be used with unbuffered cursor as default cursors used by pymysql and postgres
+		        This should be used with unbuffered cursor as default cursors used by mysqlclient and postgres
 		        buffer the results internally. See `Database.unbuffered_cursor`.
 		Examples:
 
@@ -454,23 +451,23 @@ class Database:
 		conf = frappe.local.conf
 
 		if conf.allow_tests and get_print_sql_flag():
-			_query = _query or str(mogrified_query)
+			_query = _query or redact_credentials(str(mogrified_query))
 			print(_query)
 
 		if debug:
-			_query = _query or str(mogrified_query)
+			_query = _query or redact_credentials(str(mogrified_query))
 			frappe.log(_query)
 
 		if conf.logging == 2:
-			_query = _query or str(mogrified_query)
+			_query = _query or redact_credentials(str(mogrified_query))
 			frappe.log(f"#### query\n{_query}\n####")
 
 		if query_type in DDL_QUERY_TYPES:
-			_query = _query or str(mogrified_query)
+			_query = _query or redact_credentials(str(mogrified_query))
 			self.logger.warning("DDL Query made to DB:\n" + _query)
 
 		if frappe.local.flags.in_migrate:
-			_query = _query or str(mogrified_query)
+			_query = _query or redact_credentials(str(mogrified_query))
 			self.log_touched_tables(_query, query_type)
 
 	def log_query(self, query: str, query_type: str, values: QueryValues = None, debug: bool = False) -> str:
